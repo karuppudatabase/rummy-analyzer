@@ -1,6 +1,11 @@
 from flask import Flask, render_template, request, jsonify
 from itertools import combinations
 import os
+import json
+from PIL import Image
+from google import genai
+from google.genai import types
+
 
 app = Flask(__name__)
 
@@ -268,6 +273,55 @@ def analyze():
         "best_discard": best_discard
     })
 
+@app.route('/api/scan-screenshot', methods=['POST'])
+def scan_screenshot():
+    if 'image' not in request.files:
+        return jsonify({"error": "No screenshot uploaded"}), 400
+
+    file = request.files['image']
+    img = Image.open(file.stream)
+
+    client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+    prompt = """
+    Extract the playing cards from this Indian Rummy mobile game screenshot.
+    Use card codes: Rank + Suit (S=Spades, H=Hearts, D=Diamonds, C=Clubs), e.g., 8S, 10H, KD, AC, or PJ for Printed Joker.
+    1. wild_rank: Rank of the sideways joker card tucked under the closed deck (e.g., "2", "K", "A").
+    2. hand: List of the 13 or 14 cards in the player's bottom hand row from left to right.
+    3. open_deck: The face-up card on the OPEN DECK pile (or null if empty).
+    Return ONLY valid JSON:
+    {"wild_rank": "2", "hand": ["8S", "9S", ...], "open_deck": "4D"}
+    """
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[img, prompt],
+        config=types.GenerateContentConfig(response_mime_type="application/json")
+    )
+
+    parsed = json.loads(response.text)
+    hand = parsed.get("hand", [])
+    wild_rank = parsed.get("wild_rank", "A")
+    open_deck = parsed.get("open_deck")
+    seen = [open_deck] if open_deck else []
+
+    pure_seqs, impure_seqs, sets, ungrouped, points, has_pure, has_two_seqs = find_best_grouping(hand, wild_rank)
+    predictions = predict_next_cards(ungrouped, hand, seen, wild_rank)
+    best_discard = suggest_discard(ungrouped, seen, wild_rank)
+
+    return jsonify({
+        "detected_hand": hand,
+        "detected_wild": wild_rank,
+        "detected_open": open_deck,
+        "pure_sequences": pure_seqs,
+        "impure_sequences": impure_seqs,
+        "sets": sets,
+        "ungrouped": ungrouped,
+        "points": points,
+        "has_pure": has_pure,
+        "has_two_seqs": has_two_seqs,
+        "predictions": predictions,
+        "best_discard": best_discard
+    })
 
 
 
