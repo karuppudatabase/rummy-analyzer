@@ -50,6 +50,11 @@
       </select>
     </div>
     <div>
+      <label style="background:#2563eb; color:#fff; padding:6px 10px; border-radius:6px; font-weight:600; cursor:pointer;">
+  📷 Scan Screenshot
+  <input type="file" accept="image/*" style="display:none;" onchange="uploadScreenshot(this)" />
+      </label>
+      
       <button id="btnHand" class="mode-btn active-hand" onclick="setMode('hand')">+ My Hand (<span id="handCount">0</span>/14)</button>
       <button id="btnSeen" class="mode-btn" onclick="setMode('seen')">+ Seen (<span id="seenCount">0</span>)</button>
       <button class="clear-btn" onclick="resetAll()">Reset</button>
@@ -244,6 +249,28 @@
     }
 
     buildGrid();
+    async function uploadScreenshot(input) {
+  if (!input.files || !input.files[0]) return;
+  document.getElementById('statusBadge').innerHTML = '<span style="color:#60a5fa;">⏳ Scanning screenshot...</span>';
+
+  const formData = new FormData();
+  formData.append('image', input.files[0]);
+
+  const res = await fetch('/api/scan-screenshot', { method: 'POST', body: formData });
+  const data = await res.json();
+
+  if (data.detected_hand) {
+    myHand = data.detected_hand;
+    document.getElementById('wildRank').value = data.detected_wild || 'A';
+    if (data.detected_open && !seenCards.includes(data.detected_open)) {
+      seenCards.push(data.detected_open);
+    }
+    renderSelections();
+    analyze();
+  }
+  input.value = '';
+}
+
   </script>
 </body>
 </html>
