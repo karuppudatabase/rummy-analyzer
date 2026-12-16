@@ -1,5 +1,6 @@
 import os
 import json
+import time
 from flask import Flask, request, jsonify, render_template
 from google import genai
 from PIL import Image
@@ -7,7 +8,13 @@ from PIL import Image
 app = Flask(__name__)
 client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
-# Store seen cards across turns in memory (resets when you click 'New Game')
+# Try fastest primary model first, automatically fall back if 503 high demand occurs
+FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-3-flash-preview"
+]
+
 SEEN_CARDS = set()
 
 VISION_JSON_PROMPT = """
@@ -38,7 +45,6 @@ def calculate_closed_deck_odds(data: dict) -> dict:
     open_card = data.get("open_card", "")
     ungrouped = data.get("ungrouped_cards", [])
 
-    # Update seen cards tracker
     SEEN_CARDS.update(hand)
     if data.get("wild_joker"):
         SEEN_CARDS.add(data["wild_joker"])
@@ -48,40 +54,35 @@ def calculate_closed_deck_odds(data: dict) -> dict:
     unseen_cards = FULL_DECK - SEEN_CARDS
     useful_outs = set()
 
-    # 1. All unseen Wild Jokers are useful outs
     if wild_rank:
         for s in SUITS:
             joker_card = f"{wild_rank}{s}"
             if joker_card in unseen_cards:
                 useful_outs.add(joker_card)
 
-    # 2. Find cards that complete sequences or sets with ungrouped cards
     for c in ungrouped:
         r, s = parse_card(c)
+        if r not in RANKS:
+            continue
         r_idx = RANKS.index(r)
 
-        # Neighboring ranks in same suit (for sequences)
         for offset in [-2, -1, 1, 2]:
             if 0 <= r_idx + offset < len(RANKS):
                 target = f"{RANKS[r_idx + offset]}{s}"
                 if target in unseen_cards:
                     useful_outs.add(target)
 
-        # Same rank in other suits (for sets)
         for other_s in SUITS:
             if other_s != s:
                 target = f"{r}{other_s}"
                 if target in unseen_cards:
                     useful_outs.add(target)
 
-    # Check if the Open Card itself is one of the useful outs
     pick_open = open_card in useful_outs or (wild_rank and open_card.startswith(wild_rank))
 
-    # Calculate probability of drawing a helpful card from Closed Deck
     total_unseen = max(len(unseen_cards), 1)
     hit_chance = round((len(useful_outs) / total_unseen) * 100, 1)
 
-    # Pick highest deadwood card to drop
     point_map = {"A": 10, "K": 10, "Q": 10, "J": 10, "10": 10}
     non_joker_ungrouped = [c for c in ungrouped if not (wild_rank and c.startswith(wild_rank))]
     drop_candidates = sorted(
@@ -104,6 +105,25 @@ def crop_rummy_table(img: Image.Image) -> Image.Image:
     width, height = img.size
     return img.crop((int(width * 0.12), int(height * 0.18), int(width * 0.88), int(height * 0.96)))
 
+def generate_with_fallback(cropped_img: Image.Image):
+    last_error = None
+    for model_name in FALLBACK_MODELS:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[cropped_img, VISION_JSON_PROMPT]
+            )
+            return response.text, model_name
+        except Exception as e:
+            last_error = e
+            err_str = str(e)
+            # If temporary 503 overload or 429 rate limit, immediately try next model
+            if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str or "404" in err_str:
+                time.sleep(0.3)
+                continue
+            raise e
+    raise last_error
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -123,12 +143,8 @@ def analyze():
         img = Image.open(file.stream).convert("RGB")
         cropped_img = crop_rummy_table(img)
 
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=[cropped_img, VISION_JSON_PROMPT]
-        )
-        
-        raw_text = response.text.strip().removeprefix("```json").removesuffix("```").strip()
+        raw_response, used_model = generate_with_fallback(cropped_img)
+        raw_text = raw_response.strip().removeprefix("```json").removesuffix("```").strip()
         board_data = json.loads(raw_text)
         logic = calculate_closed_deck_odds(board_data)
 
@@ -142,6 +158,7 @@ def analyze():
               <span style="color:#8b949e; font-size:13px;">Target cards needed: {', '.join(logic['sample_outs'])}</span></li>
           <li><strong>Best Card to Drop:</strong> <strong>{logic['best_drop']}</strong> (Current Score: {board_data.get('current_points')} pts)</li>
         </ul>
+        <div style="font-size:11px; color:#484f58; text-align:right; margin-top:6px;">Model: {used_model}</div>
         """
         return jsonify({"advice": advice_html})
     except Exception as e:
