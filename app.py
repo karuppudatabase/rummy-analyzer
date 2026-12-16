@@ -1,44 +1,117 @@
 import os
+import json
 from flask import Flask, request, jsonify, render_template
 from google import genai
 from PIL import Image
 
 app = Flask(__name__)
-
-# Initialize Gemini client (Reads GEMINI_API_KEY from Render Environment Variables)
 client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
-RUMMY_PROMPT = """
-You are an expert 13-card Indian Rummy (101 Pool & Points) strategist. Analyze this cropped Roz Rummy game table and give a fast, 3-second action guide:
+# Store seen cards across turns in memory (resets when you click 'New Game')
+SEEN_CARDS = set()
 
-1. **Table Info:**
-   - **Wild Joker:** Check the card tucked under the left side of the closed deck (marked with a small joker hat/crown icon). State its rank and suit.
-   - **Open Deck:** Read the face-up card above 'OPEN DECK'.
-
-2. **Hand Summary:**
-   - Read the player's card groups at the bottom, noting which are Pure Sequence, Impure Sequence, or Invalid, and state the current Score.
-
-3. **Action Decision (Pick vs Draw):**
-   - Explicitly state whether to **PICK OPEN CARD** or **DRAW FROM CLOSED DECK** (only pick the open card if it immediately forms a sequence/set or cuts high deadwood).
-
-4. **Exact Card to Drop:**
-   - Name the exact single highest-point ungrouped card to **DROP** (e.g., K♠, Q♦, A♣) to reduce points safely.
-
-Keep the response strictly in 4 short bullet points. Use bold text for card names and actions.
+VISION_JSON_PROMPT = """
+Read this 13-card Indian Rummy screenshot and return ONLY valid JSON (no markdown, no backticks) in this exact format:
+{
+  "wild_joker": "2S",
+  "open_card": "4D",
+  "hand": ["8S", "9S", "10S", "2H", "6H", "7H", "8H", "9H", "8C", "KC", "AC", "9D", "QD"],
+  "pure_sequences": [["8S", "9S", "10S"]],
+  "impure_sequences": [["2H", "6H", "7H", "8H", "9H"]],
+  "ungrouped_cards": ["8C", "KC", "AC", "9D", "QD"],
+  "current_points": 47
+}
+Use standard short codes: Rank (A,2,3,4,5,6,7,8,9,10,J,Q,K) + Suit (S=Spades, H=Hearts, D=Diamonds, C=Clubs).
+Check the card tucked under the left side of the closed deck for wild_joker.
 """
 
+RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
+SUITS = ["S", "H", "D", "C"]
+FULL_DECK = {f"{r}{s}" for r in RANKS for s in SUITS}
+
+def parse_card(card: str):
+    return card[:-1], card[-1]
+
+def calculate_closed_deck_odds(data: dict) -> dict:
+    wild_rank = parse_card(data["wild_joker"])[0] if data.get("wild_joker") else None
+    hand = set(data.get("hand", []))
+    open_card = data.get("open_card", "")
+    ungrouped = data.get("ungrouped_cards", [])
+
+    # Update seen cards tracker
+    SEEN_CARDS.update(hand)
+    if data.get("wild_joker"):
+        SEEN_CARDS.add(data["wild_joker"])
+    if open_card:
+        SEEN_CARDS.add(open_card)
+
+    unseen_cards = FULL_DECK - SEEN_CARDS
+    useful_outs = set()
+
+    # 1. All unseen Wild Jokers are useful outs
+    if wild_rank:
+        for s in SUITS:
+            joker_card = f"{wild_rank}{s}"
+            if joker_card in unseen_cards:
+                useful_outs.add(joker_card)
+
+    # 2. Find cards that complete sequences or sets with ungrouped cards
+    for c in ungrouped:
+        r, s = parse_card(c)
+        r_idx = RANKS.index(r)
+
+        # Neighboring ranks in same suit (for sequences)
+        for offset in [-2, -1, 1, 2]:
+            if 0 <= r_idx + offset < len(RANKS):
+                target = f"{RANKS[r_idx + offset]}{s}"
+                if target in unseen_cards:
+                    useful_outs.add(target)
+
+        # Same rank in other suits (for sets)
+        for other_s in SUITS:
+            if other_s != s:
+                target = f"{r}{other_s}"
+                if target in unseen_cards:
+                    useful_outs.add(target)
+
+    # Check if the Open Card itself is one of the useful outs
+    pick_open = open_card in useful_outs or (wild_rank and open_card.startswith(wild_rank))
+
+    # Calculate probability of drawing a helpful card from Closed Deck
+    total_unseen = max(len(unseen_cards), 1)
+    hit_chance = round((len(useful_outs) / total_unseen) * 100, 1)
+
+    # Pick highest deadwood card to drop
+    point_map = {"A": 10, "K": 10, "Q": 10, "J": 10, "10": 10}
+    non_joker_ungrouped = [c for c in ungrouped if not (wild_rank and c.startswith(wild_rank))]
+    drop_candidates = sorted(
+        non_joker_ungrouped,
+        key=lambda c: point_map.get(parse_card(c)[0], int(parse_card(c)[0]) if parse_card(c)[0].isdigit() else 0),
+        reverse=True
+    )
+    best_drop = drop_candidates[0] if drop_candidates else (ungrouped[0] if ungrouped else "None")
+
+    return {
+        "pick_open": pick_open,
+        "hit_chance": hit_chance,
+        "useful_outs_count": len(useful_outs),
+        "sample_outs": sorted(list(useful_outs))[:8],
+        "unseen_count": total_unseen,
+        "best_drop": best_drop
+    }
+
 def crop_rummy_table(img: Image.Image) -> Image.Image:
-    """Crops out top headers and empty side edges to reduce upload size and boost AI speed."""
     width, height = img.size
-    left = int(width * 0.12)
-    top = int(height * 0.18)
-    right = int(width * 0.88)
-    bottom = int(height * 0.96)
-    return img.crop((left, top, right, bottom))
+    return img.crop((int(width * 0.12), int(height * 0.18), int(width * 0.88), int(height * 0.96)))
 
 @app.route("/")
 def index():
     return render_template("index.html")
+
+@app.route("/reset", methods=["POST"])
+def reset_deck():
+    SEEN_CARDS.clear()
+    return jsonify({"status": "Deck memory cleared for new round!"})
 
 @app.route("/analyze", methods=["POST"])
 def analyze():
@@ -46,20 +119,33 @@ def analyze():
         return jsonify({"error": "No screenshot uploaded"}), 400
 
     file = request.files["screenshot"]
-    if file.filename == "":
-        return jsonify({"error": "Empty file"}), 400
-
     try:
         img = Image.open(file.stream).convert("RGB")
         cropped_img = crop_rummy_table(img)
 
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
-            contents=[cropped_img, RUMMY_PROMPT]
+            contents=[cropped_img, VISION_JSON_PROMPT]
         )
-        return jsonify({"advice": response.text})
+        
+        raw_text = response.text.strip().removeprefix("```json").removesuffix("```").strip()
+        board_data = json.loads(raw_text)
+        logic = calculate_closed_deck_odds(board_data)
+
+        action_text = f"PICK {board_data['open_card']} (Open Deck)" if logic["pick_open"] else f"DRAW FROM CLOSED DECK (Skip {board_data['open_card']})"
+
+        advice_html = f"""
+        <ul>
+          <li><strong>Wild Joker:</strong> {board_data.get('wild_joker')} | <strong>Open Card:</strong> {board_data.get('open_card')}</li>
+          <li><strong>Best Action:</strong> {action_text}</li>
+          <li><strong>Closed Deck Prediction:</strong> <strong>{logic['hit_chance']}% chance</strong> ({logic['useful_outs_count']} useful cards left in {logic['unseen_count']} unseen).<br>
+              <span style="color:#8b949e; font-size:13px;">Target cards needed: {', '.join(logic['sample_outs'])}</span></li>
+          <li><strong>Best Card to Drop:</strong> <strong>{logic['best_drop']}</strong> (Current Score: {board_data.get('current_points')} pts)</li>
+        </ul>
+        """
+        return jsonify({"advice": advice_html})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Analysis failed: {str(e)}"}), 500
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=True)
