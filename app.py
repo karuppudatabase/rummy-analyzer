@@ -1,331 +1,157 @@
-from flask import Flask, render_template, request, jsonify
-from itertools import combinations
 import os
-import json
-from PIL import Image
+from flask import Flask, request, jsonify, render_template_string
 from google import genai
-from google.genai import types
-
+from PIL import Image
 
 app = Flask(__name__)
 
-SUITS = ['S', 'H', 'D', 'C']  # Spades, Hearts, Diamonds, Clubs
-RANKS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K']
-RANK_VAL = {r: i + 1 for i, r in enumerate(RANKS)}
-POINTS = {
-    'A': 10, 'K': 10, 'Q': 10, 'J': 10, '10': 10,
-    '9': 9, '8': 8, '7': 7, '6': 6, '5': 5, '4': 4, '3': 3, '2': 2, 'PJ': 0
-}
+# Initialize Gemini client (Set GEMINI_API_KEY in your environment variables)
+client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Rummy Move Advisor</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background-color: #0d1117; color: #f0f6fc; padding: 12px; display: flex; flex-direction: column; height: 100vh; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; border-bottom: 1px solid #30363d; padding-bottom: 8px; }
+    .header h2 { font-size: 16px; color: #58a6ff; }
+    .upload-btn {
+      background: #238636; color: white; border: none; padding: 14px; border-radius: 8px;
+      font-size: 16px; font-weight: bold; width: 100%; cursor: pointer; text-align: center;
+      display: block; margin-bottom: 10px; box-shadow: 0 2px 6px rgba(0,0,0,0.4);
+    }
+    .upload-btn:active { background: #2ea043; }
+    input[type="file"] { display: none; }
+    #preview { max-height: 90px; width: auto; object-fit: contain; border-radius: 6px; margin: 0 auto 10px auto; display: none; border: 1px solid #30363d; }
+    .card-box {
+      background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+      padding: 12px; flex-grow: 1; overflow-y: auto; font-size: 15px; line-height: 1.5;
+    }
+    .loading { color: #d29922; font-weight: bold; text-align: center; margin-top: 20px; }
+    .error { color: #f85149; font-weight: bold; }
+    ul { padding-left: 18px; }
+    li { margin-bottom: 8px; }
+    strong { color: #79c0ff; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h2>♠️ Rummy AI Advisor</h2>
+    <span style="font-size: 12px; color: #8b949e;">101 Pool / Points</span>
+  </div>
 
-def card_points(card, wild_rank):
-    if card == 'PJ':
-        return 0
-    rank = card[:-1]
-    if rank == wild_rank:
-        return 0
-    return POINTS[rank]
+  <label class="upload-btn" for="screenshotInput">📸 Select Lobby Screenshot</label>
+  <input type="file" id="screenshotInput" accept="image/*" onchange="processScreenshot(event)">
 
+  <img id="preview" alt="Lobby Preview">
 
-def is_joker(card, wild_rank):
-    return card == 'PJ' or card[:-1] == wild_rank
+  <div class="card-box" id="outputBox">
+    <p style="color: #8b949e; text-align: center; margin-top: 20px;">
+      Tap the button above and select your latest game screenshot for instant Pick & Drop advice.
+    </p>
+  </div>
 
+  <script>
+    async function processScreenshot(event) {
+      const file = event.target.files[0];
+      if (!file) return;
 
-def is_pure_sequence(cards):
-    if len(cards) < 3 or any(c == 'PJ' for c in cards):
-        return False
-    suits = {c[-1] for c in cards}
-    if len(suits) != 1:
-        return False
-    vals = sorted(RANK_VAL[c[:-1]] for c in cards)
-    if len(set(vals)) != len(vals):
-        return False
-    if vals == list(range(vals[0], vals[0] + len(vals))):
-        return True
-    if 1 in vals:
-        ace_high = sorted([14 if v == 1 else v for v in vals])
-        if ace_high == list(range(ace_high[0], ace_high[0] + len(ace_high))):
-            return True
-    return False
+      // Show tiny thumbnail preview
+      const preview = document.getElementById('preview');
+      preview.src = URL.createObjectURL(file);
+      preview.style.display = 'block';
 
+      const outputBox = document.getElementById('outputBox');
+      outputBox.innerHTML = '<div class="loading">⚡ Analyzing cards & calculating best drop...</div>';
 
-def is_impure_sequence(cards, wild_rank):
-    if len(cards) < 3:
-        return False
-    jokers = [c for c in cards if is_joker(c, wild_rank)]
-    non_jokers = [c for c in cards if not is_joker(c, wild_rank)]
-    if len(non_jokers) == 0:
-        return True
-    suits = {c[-1] for c in non_jokers}
-    if len(suits) != 1:
-        return False
-    vals = sorted(RANK_VAL[c[:-1]] for c in non_jokers)
-    if len(set(vals)) != len(vals):
-        return False
+      const formData = new FormData();
+      formData.append('screenshot', file);
 
-    for use_ace_high in (False, True):
-        v_list = sorted([14 if (use_ace_high and v == 1) else v for v in vals])
-        span = v_list[-1] - v_list[0] + 1
-        gaps = span - len(v_list)
-        if gaps <= len(jokers) and span <= 13:
-            return True
-    return False
+      try {
+        const response = await fetch('/analyze', {
+          method: 'POST',
+          body: formData
+        });
+        const data = await response.json();
 
+        if (data.error) {
+          outputBox.innerHTML = `<div class="error">Error: ${data.error}</div>`;
+        } else {
+          // Format bold markdown to HTML cleanly
+          let formatted = data.advice
+            .replace(/\\*\\*(.*?)\\*\\*/g, '<strong>$1</strong>')
+            .replace(/\\n/g, '<br>');
+          outputBox.innerHTML = formatted;
+        }
+      } catch (err) {
+        outputBox.innerHTML = `<div class="error">Network error: ${err.message}</div>`;
+      }
+      
+      // Reset input so you can upload the next turn's screenshot easily
+      event.target.value = '';
+    }
+  </script>
+</body>
+</html>
+"""
 
-def is_set(cards, wild_rank):
-    if len(cards) not in (3, 4):
-        return False
-    non_jokers = [c for c in cards if not is_joker(c, wild_rank)]
-    if len(non_jokers) == 0:
-        return True
-    ranks = {c[:-1] for c in non_jokers}
-    suits = [c[-1] for c in non_jokers]
-    return len(ranks) == 1 and len(suits) == len(set(suits))
+RUMMY_PROMPT = """
+You are an expert 13-card Indian Rummy (101 Pool & Points) strategist. Analyze this cropped Roz Rummy game table and give a fast, 3-second action guide:
 
+1. **Table Info:**
+   - **Wild Joker:** Check the card tucked under the left side of the closed deck (marked with a small joker hat/crown icon). State its rank and suit.
+   - **Open Deck:** Read the face-up card above 'OPEN DECK'.
 
-def find_best_grouping(hand, wild_rank):
-    remaining = list(hand)
-    pure_seqs, impure_seqs, sets = [], [], []
+2. **Hand Summary:**
+   - Read the player's card groups at the bottom, noting which are Pure Sequence, Impure Sequence, or Invalid, and state the current Score.
 
-    # 1. Pure Sequences (4-card then 3-card)
-    for size in (4, 3):
-        found = True
-        while found and len(remaining) >= size:
-            found = False
-            for combo in combinations(remaining, size):
-                if is_pure_sequence(combo):
-                    pure_seqs.append(list(combo))
-                    for c in combo:
-                        remaining.remove(c)
-                    found = True
-                    break
+3. **Action Decision (Pick vs Draw):**
+   - Explicitly state whether to **PICK OPEN CARD** or **DRAW FROM CLOSED DECK** (only pick the open card if it immediately forms a sequence/set or cuts high deadwood).
 
-    # 2. Impure Sequences (4-card then 3-card)
-    for size in (4, 3):
-        found = True
-        while found and len(remaining) >= size:
-            found = False
-            for combo in combinations(remaining, size):
-                if is_impure_sequence(combo, wild_rank):
-                    impure_seqs.append(list(combo))
-                    for c in combo:
-                        remaining.remove(c)
-                    found = True
-                    break
+4. **Exact Card to Drop:**
+   - Name the exact single highest-point ungrouped card to **DROP** (e.g., K♠, Q♦, A♣) to reduce points safely.
 
-    # 3. Sets (4-card then 3-card)
-    for size in (4, 3):
-        found = True
-        while found and len(remaining) >= size:
-            found = False
-            for combo in combinations(remaining, size):
-                if is_set(combo, wild_rank):
-                    sets.append(list(combo))
-                    for c in combo:
-                        remaining.remove(c)
-                    found = True
-                    break
+Keep the response strictly in 4 short bullet points. Use bold text for card names and actions.
+"""
 
-    has_pure = len(pure_seqs) >= 1
-    total_seqs = len(pure_seqs) + len(impure_seqs)
+def crop_rummy_table(img: Image.Image) -> Image.Image:
+    """Crops out top headers and empty side edges to reduce upload size and boost AI speed."""
+    width, height = img.size
+    left = int(width * 0.12)
+    top = int(height * 0.18)
+    right = int(width * 0.88)
+    bottom = int(height * 0.96)
+    return img.crop((left, top, right, bottom))
 
-    if not has_pure:
-        deadwood = list(hand)
-    elif total_seqs < 2:
-        deadwood = [c for grp in (impure_seqs + sets) for c in grp] + remaining
-    else:
-        deadwood = remaining
-
-    points = min(80, sum(card_points(c, wild_rank) for c in deadwood))
-    return pure_seqs, impure_seqs, sets, remaining, points, has_pure, total_seqs >= 2
-
-
-def predict_next_cards(ungrouped, hand, seen_cards, wild_rank):
-    non_jokers = [c for c in ungrouped if not is_joker(c, wild_rank)]
-    needed_reasons = {}
-
-    for c1, c2 in combinations(non_jokers, 2):
-        r1, s1 = c1[:-1], c1[-1]
-        r2, s2 = c2[:-1], c2[-1]
-        v1, v2 = RANK_VAL[r1], RANK_VAL[r2]
-
-        if s1 == s2:
-            low, high = min(v1, v2), max(v1, v2)
-            diff = high - low
-            if diff == 1:
-                if low > 1:
-                    target = f"{RANKS[low - 2]}{s1}"
-                    needed_reasons[target] = f"Completes {c1}-{c2} pure sequence"
-                if high < 13:
-                    target = f"{RANKS[high]}{s1}"
-                    needed_reasons[target] = f"Completes {c1}-{c2} pure sequence"
-                elif high == 13:
-                    target = f"A{s1}"
-                    needed_reasons[target] = f"Completes {c1}-{c2}-A pure sequence"
-            elif diff == 2:
-                target = f"{RANKS[low]}{s1}"
-                needed_reasons[target] = f"Fills gap in {c1}-{c2} pure sequence"
-            elif low == 1 and high in (12, 13):
-                missing_v = 13 if high == 12 else 12
-                target = f"{RANKS[missing_v - 1]}{s1}"
-                needed_reasons[target] = "Completes A-Q-K pure sequence"
-
-        if r1 == r2 and s1 != s2:
-            for s in SUITS:
-                if s not in (s1, s2):
-                    target = f"{r1}{s}"
-                    needed_reasons[target] = f"Completes {r1} set ({c1}, {c2})"
-
-    total_cards = 106
-    used_cards = hand + seen_cards
-    unseen_total = max(1, total_cards - len(used_cards))
-
-    predictions = []
-    for card, reason in needed_reasons.items():
-        copies_used = used_cards.count(card)
-        copies_left = max(0, 2 - copies_used)
-        prob = round((copies_left / unseen_total) * 100, 1)
-        predictions.append({
-            "card": card,
-            "reason": reason,
-            "copies_left": copies_left,
-            "probability": prob
-        })
-
-    joker_cards = ['PJ'] + [f"{wild_rank}{s}" for s in SUITS]
-    jokers_used = sum(used_cards.count(jc) for jc in joker_cards)
-    jokers_left = max(0, 10 - jokers_used)
-    predictions.append({
-        "card": f"Any Joker ({wild_rank}/PJ)",
-        "reason": "Connects any 2-card partial meld",
-        "copies_left": jokers_left,
-        "probability": round((jokers_left / unseen_total) * 100, 1)
-    })
-
-    predictions.sort(key=lambda x: x["probability"], reverse=True)
-    return predictions[:6]
-
-
-def suggest_discard(ungrouped, seen_cards, wild_rank):
-    candidates = [c for c in ungrouped if not is_joker(c, wild_rank)]
-    if not candidates:
-        return None
-
-    scored = []
-    for c in candidates:
-        r, s = c[:-1], c[-1]
-        v = RANK_VAL[r]
-        pts = POINTS[r]
-
-        synergy = 0
-        for other in candidates:
-            if other == c:
-                continue
-            orank, osuit = other[:-1], other[-1]
-            ov = RANK_VAL[orank]
-            if osuit == s and abs(v - ov) <= 2:
-                synergy += 15
-            if orank == r and osuit != s:
-                synergy += 12
-
-        middle_bonus = 5 if 5 <= v <= 8 else 0
-        seen_adjacent = sum(
-            1 for sc in seen_cards
-            if sc != 'PJ' and sc[-1] == s and abs(RANK_VAL[sc[:-1]] - v) == 1
-        )
-
-        discard_score = pts + (seen_adjacent * 4) - synergy - middle_bonus
-        scored.append((discard_score, c, pts, synergy))
-
-    scored.sort(reverse=True)
-    best = scored[0]
-    reason = f"High penalty ({best[2]} pts)" if best[2] >= 10 else f"Isolated card ({best[2]} pts)"
-    if best[3] == 0:
-        reason += ", no sequence/set links"
-    return {"card": best[1], "reason": reason}
-
-
-@app.route('/')
+@app.route("/")
 def index():
-    return render_template('index.html')
+    return render_template_string(HTML_TEMPLATE)
 
-
-@app.route('/api/analyze', methods=['POST'])
+@app.route("/analyze", methods=["POST"])
 def analyze():
-    data = request.get_json(silent=True) or {}
-    hand = data.get('hand', [])
-    seen = data.get('seen', [])
-    wild_rank = data.get('wild_rank', 'A')
-
-    pure_seqs, impure_seqs, sets, ungrouped, points, has_pure, has_two_seqs = find_best_grouping(hand, wild_rank)
-    predictions = predict_next_cards(ungrouped, hand, seen, wild_rank)
-    best_discard = suggest_discard(ungrouped, seen, wild_rank)
-
-    return jsonify({
-        "pure_sequences": pure_seqs,
-        "impure_sequences": impure_seqs,
-        "sets": sets,
-        "ungrouped": ungrouped,
-        "points": points,
-        "has_pure": has_pure,
-        "has_two_seqs": has_two_seqs,
-        "predictions": predictions,
-        "best_discard": best_discard
-    })
-
-@app.route('/api/scan-screenshot', methods=['POST'])
-def scan_screenshot():
-    if 'image' not in request.files:
+    if "screenshot" not in request.files:
         return jsonify({"error": "No screenshot uploaded"}), 400
 
-    file = request.files['image']
-    img = Image.open(file.stream)
+    file = request.files["screenshot"]
+    if file.filename == "":
+        return jsonify({"error": "Empty file"}), 400
 
-    client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-    prompt = """
-    Extract the playing cards from this Indian Rummy mobile game screenshot.
-    Use card codes: Rank + Suit (S=Spades, H=Hearts, D=Diamonds, C=Clubs), e.g., 8S, 10H, KD, AC, or PJ for Printed Joker.
-    1. wild_rank: Rank of the sideways joker card tucked under the closed deck (e.g., "2", "K", "A").
-    2. hand: List of the 13 or 14 cards in the player's bottom hand row from left to right.
-    3. open_deck: The face-up card on the OPEN DECK pile (or null if empty).
-    Return ONLY valid JSON:
-    {"wild_rank": "2", "hand": ["8S", "9S", ...], "open_deck": "4D"}
-    """
+    try:
+        img = Image.open(file.stream).convert("RGB")
+        cropped_img = crop_rummy_table(img)
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[img, prompt],
-        config=types.GenerateContentConfig(response_mime_type="application/json")
-    )
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[cropped_img, RUMMY_PROMPT]
+        )
+        return jsonify({"advice": response.text})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
-    parsed = json.loads(response.text)
-    hand = parsed.get("hand", [])
-    wild_rank = parsed.get("wild_rank", "A")
-    open_deck = parsed.get("open_deck")
-    seen = [open_deck] if open_deck else []
-
-    pure_seqs, impure_seqs, sets, ungrouped, points, has_pure, has_two_seqs = find_best_grouping(hand, wild_rank)
-    predictions = predict_next_cards(ungrouped, hand, seen, wild_rank)
-    best_discard = suggest_discard(ungrouped, seen, wild_rank)
-
-    return jsonify({
-        "detected_hand": hand,
-        "detected_wild": wild_rank,
-        "detected_open": open_deck,
-        "pure_sequences": pure_seqs,
-        "impure_sequences": impure_seqs,
-        "sets": sets,
-        "ungrouped": ungrouped,
-        "points": points,
-        "has_pure": has_pure,
-        "has_two_seqs": has_two_seqs,
-        "predictions": predictions,
-        "best_discard": best_discard
-    })
-
-
-
-if __name__ == '__main__':
-    port = int(os.environ.get('PORT', 5000))
-    app.run(host='0.0.0.0', port=port)
-    
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)
